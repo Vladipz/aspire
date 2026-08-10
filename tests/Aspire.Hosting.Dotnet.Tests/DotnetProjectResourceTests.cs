@@ -4,13 +4,17 @@
 #pragma warning disable ASPIREDOTNETPROJECT001
 #pragma warning disable ASPIREEXTENSION001
 #pragma warning disable ASPIREPERSISTENCE001
+#pragma warning disable ASPIREPIPELINES001
 
 using System.Text.Json;
 using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Dcp.Model;
+using Aspire.Hosting.Pipelines;
 using Aspire.Hosting.Resources;
 using Aspire.Hosting.Tests.Utils;
 using Aspire.Hosting.Utils;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace Aspire.Hosting.Dotnet.Tests;
 
@@ -85,6 +89,165 @@ public class DotnetProjectResourceTests(ITestOutputHelper outputHelper)
 
         Assert.True(app.Resource.TryGetLastAnnotation<IProjectMetadata>(out var metadata));
         Assert.Equal(projectPath, metadata.ProjectPath);
+    }
+
+    [Theory]
+    [InlineData("project")]
+    [InlineData("directory")]
+    [InlineData("file")]
+    public async Task AddDotnetProject_InPublishMode_ManifestPublishingThrows(string appKind)
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        var appPath = appKind switch
+        {
+            "project" => CreateFile(workspace.Path, "MyService.csproj"),
+            "directory" => CreateProjectDirectory(workspace.Path),
+            "file" => CreateFile(workspace.Path, "service.cs"),
+            _ => throw new ArgumentOutOfRangeException(nameof(appKind), appKind, null)
+        };
+
+        using var builder = TestDistributedApplicationBuilder.Create(DistributedApplicationOperation.Publish);
+        var app = builder.AddDotnetProject("svc", appPath, o => o.ExcludeLaunchProfile = true);
+
+        await Assert.ThrowsAsync<DistributedApplicationException>(
+            () => ManifestUtils.GetManifest(app.Resource, workspace.Path));
+    }
+
+    [Theory]
+    [InlineData(WellKnownPipelineSteps.Publish)]
+    [InlineData(WellKnownPipelineSteps.Deploy)]
+    public async Task AddDotnetProject_InPublishMode_PipelineThrows(string step)
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        var projectPath = CreateFile(workspace.Path, "MyService.csproj");
+        using var builder = TestDistributedApplicationBuilder.Create(DistributedApplicationOperation.Publish, step: step);
+        builder.AddDotnetProject("svc", projectPath, o => o.ExcludeLaunchProfile = true);
+
+        using var app = builder.Build();
+        await Assert.ThrowsAsync<DistributedApplicationException>(
+            () => ExecutePipelineAsync(app));
+    }
+
+    [Fact]
+    public async Task AddDotnetProject_InPublishMode_ManifestPipelineFailsBeforeCreatingOutput()
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        using var builder = TestDistributedApplicationBuilder.Create(
+            DistributedApplicationOperation.Publish,
+            workspace.Path,
+            step: "publish-manifest");
+        builder.AddDotnetProject("svc", CreateFile(workspace.Path, "MyService.csproj"), o => o.ExcludeLaunchProfile = true);
+
+        using var app = builder.Build();
+        await Assert.ThrowsAsync<DistributedApplicationException>(
+            () => ExecutePipelineAsync(app));
+
+        Assert.False(File.Exists(Path.Combine(workspace.Path, "aspire-manifest.json")));
+    }
+
+    [Theory]
+    [InlineData(WellKnownPipelineSteps.Publish, WellKnownPipelineSteps.PublishPrereq)]
+    [InlineData(WellKnownPipelineSteps.Deploy, WellKnownPipelineSteps.DeployPrereq)]
+    public async Task AddDotnetProject_InPublishMode_BlocksPublishAndDeployWork(string step, string prerequisiteStep)
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        using var builder = TestDistributedApplicationBuilder.Create(DistributedApplicationOperation.Publish, step: step);
+        builder.AddDotnetProject("svc", CreateFile(workspace.Path, "MyService.csproj"), o => o.ExcludeLaunchProfile = true);
+
+        var workExecuted = false;
+        builder.Pipeline.AddStep(new PipelineStep
+        {
+            Name = $"test-{step}-work",
+            Action = _ =>
+            {
+                workExecuted = true;
+                return Task.CompletedTask;
+            },
+            DependsOnSteps = [prerequisiteStep],
+            RequiredBySteps = [step]
+        });
+
+        using var app = builder.Build();
+        await Assert.ThrowsAsync<DistributedApplicationException>(() => ExecutePipelineAsync(app));
+
+        Assert.False(workExecuted);
+    }
+
+    [Fact]
+    public async Task DirectlyConstructedDotnetProjectResource_InPublishMode_PipelineThrows()
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        using var builder = TestDistributedApplicationBuilder.Create(DistributedApplicationOperation.Publish);
+        builder.AddResource(new DotnetProjectResource("svc", workspace.Path));
+
+        using var app = builder.Build();
+        await Assert.ThrowsAsync<DistributedApplicationException>(
+            () => ExecutePipelineAsync(app));
+    }
+
+    [Fact]
+    public async Task MultipleDotnetProjectResources_WithExplicitOptIns_InPublishMode_PipelineThrows()
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        using var builder = TestDistributedApplicationBuilder.Create(DistributedApplicationOperation.Publish);
+        builder.AddDotnetProject("api", CreateFile(workspace.Path, "Api.csproj"), o => o.ExcludeLaunchProfile = true);
+        builder.AddDotnetProject("worker", CreateFile(workspace.Path, "Worker.csproj"), o => o.ExcludeLaunchProfile = true);
+        builder.AddDotnetProject("excluded", CreateFile(workspace.Path, "Excluded.csproj"), o => o.ExcludeLaunchProfile = true)
+            .ExcludeFromManifest();
+        builder.AddDotnetProject("containerized", CreateFile(workspace.Path, "Containerized.csproj"), o => o.ExcludeLaunchProfile = true)
+            .PublishAsDockerFile();
+
+        using var app = builder.Build();
+        await Assert.ThrowsAsync<DistributedApplicationException>(
+            () => ExecutePipelineAsync(app));
+    }
+
+    [Fact]
+    public async Task AddDotnetProject_ExcludedFromManifest_DoesNotFailPublishing()
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        var projectPath = CreateFile(workspace.Path, "MyService.csproj");
+        using var builder = TestDistributedApplicationBuilder.Create(DistributedApplicationOperation.Publish);
+        var resource = builder.AddDotnetProject("svc", projectPath, o => o.ExcludeLaunchProfile = true)
+            .ExcludeFromManifest();
+
+        using var app = builder.Build();
+        await ExecutePipelineAsync(app);
+
+        var manifest = await ManifestUtils.GetManifestOrNull(resource.Resource, workspace.Path);
+        Assert.Null(manifest);
+    }
+
+    [Fact]
+    public async Task AddDotnetProject_PublishAsDockerFile_ProducesContainerManifest()
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        var projectPath = CreateFile(workspace.Path, "MyService.csproj");
+        await File.WriteAllTextAsync(Path.Combine(workspace.Path, "Dockerfile"), "FROM scratch");
+
+        using var builder = TestDistributedApplicationBuilder.Create(DistributedApplicationOperation.Publish);
+        var resource = builder.AddDotnetProject("svc", projectPath, o => o.ExcludeLaunchProfile = true)
+            .PublishAsDockerFile();
+
+        using var app = builder.Build();
+        await ExecutePipelineAsync(app);
+
+        var manifest = await ManifestUtils.GetManifest(resource.Resource, workspace.Path);
+        var expected =
+            """
+            {
+              "type": "container.v1",
+              "build": {
+                "context": ".",
+                "dockerfile": "Dockerfile"
+              },
+              "env": {
+                "OTEL_DOTNET_EXPERIMENTAL_OTLP_RETRY": "in_memory"
+              }
+            }
+            """;
+
+        Assert.Equal(expected, manifest.ToString(), ignoreLineEndingDifferences: true, ignoreWhiteSpaceDifferences: true);
     }
 
     [Fact]
@@ -440,5 +603,32 @@ public class DotnetProjectResourceTests(ITestOutputHelper outputHelper)
         Assert.Equal("--no-cache", args[3]);
         Assert.Contains("--no-launch-profile", args);
         Assert.Equal("--flag", args[^1]);
+    }
+
+    private static Task ExecutePipelineAsync(DistributedApplication app)
+    {
+        var pipeline = app.Services.GetRequiredService<IDistributedApplicationPipeline>();
+        var context = new PipelineContext(
+            app.Services.GetRequiredService<DistributedApplicationModel>(),
+            app.Services.GetRequiredService<DistributedApplicationExecutionContext>(),
+            app.Services,
+            app.Services.GetRequiredService<ILogger<DotnetProjectResourceTests>>(),
+            CancellationToken.None);
+
+        return pipeline.ExecuteAsync(context);
+    }
+
+    private static string CreateProjectDirectory(string workspacePath)
+    {
+        var projectDirectory = Directory.CreateDirectory(Path.Combine(workspacePath, "MyService"));
+        CreateFile(projectDirectory.FullName, "MyService.csproj");
+        return projectDirectory.FullName;
+    }
+
+    private static string CreateFile(string directory, string fileName)
+    {
+        var path = Path.Combine(directory, fileName);
+        File.WriteAllText(path, string.Empty);
+        return path;
     }
 }
