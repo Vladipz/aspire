@@ -120,13 +120,16 @@ public class DotnetProjectResource : ExecutableResource, IResourceWithServiceDis
 
     private static IEnumerable<PipelineStep> GetPublishAndDeploySteps(IReadOnlyList<PipelineStep> steps)
     {
-        // Before-start steps also run in Run mode. Gate publish/deploy work up to this shared boundary,
-        // but do not make startup work depend on publish validation.
-        var beforeStartStepNames = GetStepsRequiredByRoots(steps, [WellKnownPipelineSteps.BeforeStart])
+        // Before-start and build steps also run outside publish/deploy. Gate publish/deploy work up to these
+        // shared boundaries, but do not make startup or build work depend on publish validation. BuildPrereq
+        // is an explicit root because Build reaches it only when the model has build work.
+        var nonPublishStepNames = GetStepsRequiredByRoots(
+            steps,
+            [WellKnownPipelineSteps.BeforeStart, WellKnownPipelineSteps.Build, WellKnownPipelineSteps.BuildPrereq])
             .Select(step => step.Name)
             .ToHashSet(StringComparer.Ordinal);
 
-        return GetStepsRequiredByRoots(steps, s_publishAndDeployRootStepNames, beforeStartStepNames);
+        return GetStepsRequiredByRoots(steps, s_publishAndDeployRootStepNames, nonPublishStepNames);
     }
 
     private static IEnumerable<PipelineStep> GetStepsRequiredByRoots(

@@ -194,6 +194,36 @@ public class DotnetProjectResourceTests(ITestOutputHelper outputHelper)
     }
 
     [Fact]
+    public async Task AddDotnetProject_InBuildMode_DoesNotRunPublishValidation()
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        using var builder = TestDistributedApplicationBuilder.Create(
+            DistributedApplicationOperation.Publish,
+            step: WellKnownPipelineSteps.Build);
+        builder.AddDotnetProject("svc", CreateFile(workspace.Path, "MyService.csproj"), o => o.ExcludeLaunchProfile = true);
+
+        // This matches build work registered by buildable project and container resources:
+        //   build -> test-build-work -> build-prereq -> process-parameters
+        var workExecuted = false;
+        builder.Pipeline.AddStep(new PipelineStep
+        {
+            Name = "test-build-work",
+            Action = _ =>
+            {
+                workExecuted = true;
+                return Task.CompletedTask;
+            },
+            DependsOnSteps = [WellKnownPipelineSteps.BuildPrereq],
+            RequiredBySteps = [WellKnownPipelineSteps.Build]
+        });
+
+        using var app = builder.Build();
+        await ExecutePipelineAsync(app);
+
+        Assert.True(workExecuted);
+    }
+
+    [Fact]
     public async Task AddDotnetProject_InRunMode_DoesNotGateSharedBeforeStartWork()
     {
         using var workspace = TemporaryWorkspace.Create(outputHelper);
