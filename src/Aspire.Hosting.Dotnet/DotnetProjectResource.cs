@@ -4,6 +4,8 @@
 using System.Diagnostics.CodeAnalysis;
 using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Pipelines;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 
 #pragma warning disable ASPIREPROJECTS001 // ProjectLaunchDefaultsAnnotation is experimental.
 #pragma warning disable ASPIREPIPELINES001 // Pipeline APIs are experimental.
@@ -39,6 +41,14 @@ public class DotnetProjectResource : ExecutableResource, IResourceWithServiceDis
         WellKnownPipelineSteps.Deploy,
         WellKnownPipelineSteps.DeployPrereq,
         PublishManifestStepName
+    ];
+    private static readonly string[] s_publishAndDeployWorkRootStepNames =
+    [
+        .. s_publishAndDeployRootStepNames,
+        WellKnownPipelineSteps.Build,
+        WellKnownPipelineSteps.BuildPrereq,
+        WellKnownPipelineSteps.Push,
+        WellKnownPipelineSteps.PushPrereq
     ];
     private readonly ManifestPublishingCallbackAnnotation _unsupportedPublishCallback;
 
@@ -84,9 +94,9 @@ public class DotnetProjectResource : ExecutableResource, IResourceWithServiceDis
             ];
         }));
 
-        // Pipeline configuration completes before any step action is scheduled. Add a direct dependency to every
-        // step reachable from a publish or deploy root so validation also gates sibling work that does not follow
-        // the publish-prereq/deploy-prereq convention.
+        // Configuration callbacks run in model order, so later compute-environment callbacks may not have attached
+        // build and push work to publish or deploy yet. Use those steps' stable aggregation roots to add the
+        // validation dependency before any step action can be scheduled.
         Annotations.Add(new PipelineConfigurationAnnotation(context =>
         {
             var validationStep = context.Steps.SingleOrDefault(step =>
@@ -99,7 +109,7 @@ public class DotnetProjectResource : ExecutableResource, IResourceWithServiceDis
                 return;
             }
 
-            foreach (var step in GetPublishAndDeploySteps(context.Steps))
+            foreach (var step in GetPublishAndDeploySteps(context))
             {
                 if (!ReferenceEquals(step, validationStep) &&
                     !step.DependsOnSteps.Contains(ValidateDotnetProjectPublishStepName))
@@ -118,18 +128,26 @@ public class DotnetProjectResource : ExecutableResource, IResourceWithServiceDis
         this.TryGetLastAnnotation<ManifestPublishingCallbackAnnotation>(out var effectiveCallback) &&
         ReferenceEquals(effectiveCallback, _unsupportedPublishCallback);
 
-    private static IEnumerable<PipelineStep> GetPublishAndDeploySteps(IReadOnlyList<PipelineStep> steps)
+    private static IEnumerable<PipelineStep> GetPublishAndDeploySteps(PipelineConfigurationContext context)
     {
-        // Before-start and build steps also run outside publish/deploy. Gate publish/deploy work up to these
-        // shared boundaries, but do not make startup or build work depend on publish validation. BuildPrereq
-        // is an explicit root because Build reaches it only when the model has build work.
-        var nonPublishStepNames = GetStepsRequiredByRoots(
-            steps,
-            [WellKnownPipelineSteps.BeforeStart, WellKnownPipelineSteps.Build, WellKnownPipelineSteps.BuildPrereq])
+        var selectedStepName = context.Services.GetRequiredService<IOptions<PipelineOptions>>().Value.Step;
+        if (!string.IsNullOrWhiteSpace(selectedStepName) &&
+            !GetStepsRequiredByRoots(context.Steps, [selectedStepName])
+                .Any(step => s_publishAndDeployRootStepNames.Contains(step.Name, StringComparer.Ordinal)))
+        {
+            return [];
+        }
+
+        // Before-start resolves the same pipeline graph before publish execution and can share preparation steps
+        // with deploy. Keep that branch usable, while gating build and push work only when the selected target
+        // actually reaches publish or deploy.
+        var beforeStartStepNames = GetStepsRequiredByRoots(
+            context.Steps,
+            [WellKnownPipelineSteps.BeforeStart])
             .Select(step => step.Name)
             .ToHashSet(StringComparer.Ordinal);
 
-        return GetStepsRequiredByRoots(steps, s_publishAndDeployRootStepNames, nonPublishStepNames);
+        return GetStepsRequiredByRoots(context.Steps, s_publishAndDeployWorkRootStepNames, beforeStartStepNames);
     }
 
     private static IEnumerable<PipelineStep> GetStepsRequiredByRoots(

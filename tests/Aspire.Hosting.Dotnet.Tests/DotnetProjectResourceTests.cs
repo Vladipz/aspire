@@ -193,6 +193,49 @@ public class DotnetProjectResourceTests(ITestOutputHelper outputHelper)
         Assert.False(workExecuted);
     }
 
+    [Theory]
+    [InlineData(WellKnownPipelineSteps.Build)]
+    [InlineData(WellKnownPipelineSteps.Push)]
+    public async Task AddDotnetProject_InDeployMode_BlocksWorkWiredByLaterConfigurationCallback(string workRootStep)
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        using var builder = TestDistributedApplicationBuilder.Create(
+            DistributedApplicationOperation.Publish,
+            step: WellKnownPipelineSteps.Deploy);
+        builder.AddDotnetProject("svc", CreateFile(workspace.Path, "MyService.csproj"), o => o.ExcludeLaunchProfile = true);
+
+        var workStepName = $"test-{workRootStep}-work";
+        var deployStepName = $"test-{workRootStep}-deploy";
+        var workExecuted = 0;
+        builder.Pipeline.AddStep(new PipelineStep
+        {
+            Name = workStepName,
+            Action = _ =>
+            {
+                Interlocked.Exchange(ref workExecuted, 1);
+                return Task.CompletedTask;
+            },
+            RequiredBySteps = [workRootStep]
+        });
+        builder.Pipeline.AddStep(new PipelineStep
+        {
+            Name = deployStepName,
+            Action = _ => Task.CompletedTask,
+            RequiredBySteps = [WellKnownPipelineSteps.Deploy]
+        });
+
+        // The resource is deliberately added after the .NET project so this callback runs after the validation
+        // callback, matching compute environments that attach build and push work to deploy late.
+        builder.AddContainer("late-wiring", "image")
+            .WithPipelineConfiguration(context =>
+                context.Steps.Single(step => step.Name == deployStepName).DependsOn(workStepName));
+
+        using var app = builder.Build();
+        await Assert.ThrowsAsync<DistributedApplicationException>(() => ExecutePipelineAsync(app));
+
+        Assert.Equal(0, Volatile.Read(ref workExecuted));
+    }
+
     [Fact]
     public async Task AddDotnetProject_InBuildMode_DoesNotRunPublishValidation()
     {
@@ -215,6 +258,34 @@ public class DotnetProjectResourceTests(ITestOutputHelper outputHelper)
             },
             DependsOnSteps = [WellKnownPipelineSteps.BuildPrereq],
             RequiredBySteps = [WellKnownPipelineSteps.Build]
+        });
+
+        using var app = builder.Build();
+        await ExecutePipelineAsync(app);
+
+        Assert.True(workExecuted);
+    }
+
+    [Fact]
+    public async Task AddDotnetProject_InPushMode_DoesNotRunPublishValidation()
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        using var builder = TestDistributedApplicationBuilder.Create(
+            DistributedApplicationOperation.Publish,
+            step: WellKnownPipelineSteps.Push);
+        builder.AddDotnetProject("svc", CreateFile(workspace.Path, "MyService.csproj"), o => o.ExcludeLaunchProfile = true);
+
+        var workExecuted = false;
+        builder.Pipeline.AddStep(new PipelineStep
+        {
+            Name = "test-push-work",
+            Action = _ =>
+            {
+                workExecuted = true;
+                return Task.CompletedTask;
+            },
+            DependsOnSteps = [WellKnownPipelineSteps.PushPrereq],
+            RequiredBySteps = [WellKnownPipelineSteps.Push]
         });
 
         using var app = builder.Build();
