@@ -20,6 +20,20 @@ namespace Aspire.Hosting.Dotnet.Tests;
 
 public class DotnetProjectResourceTests(ITestOutputHelper outputHelper)
 {
+    private static readonly string[] s_unsupportedPublishMessageFragments =
+    [
+        "is not supported",
+        "C# AppHost",
+        "AddProject<TProject>(...)",
+        "AddCSharpApp(...)",
+        "addCSharpApp(...)",
+        "PublishAsDockerFile(...)",
+        "publishAsDockerFile(...)",
+        "ExcludeFromManifest()",
+        "excludeFromManifest()",
+        "TypeScript"
+    ];
+
     [Fact]
     public async Task AddDotnetProject_ProjectFile_ProducesDotnetRunProjectArgs()
     {
@@ -109,8 +123,10 @@ public class DotnetProjectResourceTests(ITestOutputHelper outputHelper)
         using var builder = TestDistributedApplicationBuilder.Create(DistributedApplicationOperation.Publish);
         var app = builder.AddDotnetProject("svc", appPath, o => o.ExcludeLaunchProfile = true);
 
-        await Assert.ThrowsAsync<DistributedApplicationException>(
+        var exception = await Assert.ThrowsAsync<DistributedApplicationException>(
             () => ManifestUtils.GetManifest(app.Resource, workspace.Path));
+
+        AssertUnsupportedPublishMessage(exception, "Resource 'svc' is a DotnetProjectResource.");
     }
 
     [Theory]
@@ -124,8 +140,10 @@ public class DotnetProjectResourceTests(ITestOutputHelper outputHelper)
         builder.AddDotnetProject("svc", projectPath, o => o.ExcludeLaunchProfile = true);
 
         using var app = builder.Build();
-        await Assert.ThrowsAsync<DistributedApplicationException>(
+        var exception = await Assert.ThrowsAsync<DistributedApplicationException>(
             () => ExecutePipelineAsync(app));
+
+        AssertUnsupportedPublishMessage(exception, "Resource 'svc' is a DotnetProjectResource.");
     }
 
     [Fact]
@@ -146,14 +164,17 @@ public class DotnetProjectResourceTests(ITestOutputHelper outputHelper)
     }
 
     [Theory]
-    [InlineData(WellKnownPipelineSteps.Publish, WellKnownPipelineSteps.PublishPrereq)]
-    [InlineData(WellKnownPipelineSteps.Deploy, WellKnownPipelineSteps.DeployPrereq)]
-    public async Task AddDotnetProject_InPublishMode_BlocksPublishAndDeployWork(string step, string prerequisiteStep)
+    [InlineData(WellKnownPipelineSteps.Publish)]
+    [InlineData(WellKnownPipelineSteps.Deploy)]
+    public async Task AddDotnetProject_InPublishMode_BlocksSiblingPublishAndDeployWork(string step)
     {
         using var workspace = TemporaryWorkspace.Create(outputHelper);
         using var builder = TestDistributedApplicationBuilder.Create(DistributedApplicationOperation.Publish, step: step);
         builder.AddDotnetProject("svc", CreateFile(workspace.Path, "MyService.csproj"), o => o.ExcludeLaunchProfile = true);
 
+        // This matches publish steps such as Docker Compose's:
+        //   test-{step}-work --RequiredBy--> publish/deploy
+        // The sibling intentionally has no dependency on publish-prereq/deploy-prereq.
         var workExecuted = false;
         builder.Pipeline.AddStep(new PipelineStep
         {
@@ -163,7 +184,6 @@ public class DotnetProjectResourceTests(ITestOutputHelper outputHelper)
                 workExecuted = true;
                 return Task.CompletedTask;
             },
-            DependsOnSteps = [prerequisiteStep],
             RequiredBySteps = [step]
         });
 
@@ -171,6 +191,35 @@ public class DotnetProjectResourceTests(ITestOutputHelper outputHelper)
         await Assert.ThrowsAsync<DistributedApplicationException>(() => ExecutePipelineAsync(app));
 
         Assert.False(workExecuted);
+    }
+
+    [Fact]
+    public async Task AddDotnetProject_InRunMode_DoesNotGateSharedBeforeStartWork()
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        using var builder = TestDistributedApplicationBuilder.Create(DistributedApplicationOperation.Run);
+        builder.Services.Configure<PipelineOptions>(options => options.Step = WellKnownPipelineSteps.BeforeStart);
+        builder.AddDotnetProject("svc", CreateFile(workspace.Path, "MyService.csproj"), o => o.ExcludeLaunchProfile = true);
+
+        // This matches the Docker Compose dependency shape:
+        //   deploy -> test-deploy -> test-prepare -> validate-compute-environments <- before-start
+        // The shared validation step must remain usable by Run mode without invoking publish validation.
+        builder.Pipeline.AddStep(new PipelineStep
+        {
+            Name = "test-prepare",
+            Action = _ => Task.CompletedTask,
+            DependsOnSteps = [WellKnownPipelineSteps.ValidateComputeEnvironments]
+        });
+        builder.Pipeline.AddStep(new PipelineStep
+        {
+            Name = "test-deploy",
+            Action = _ => Task.CompletedTask,
+            DependsOnSteps = ["test-prepare"],
+            RequiredBySteps = [WellKnownPipelineSteps.Deploy]
+        });
+
+        using var app = builder.Build();
+        await ExecutePipelineAsync(app);
     }
 
     [Fact]
@@ -198,8 +247,12 @@ public class DotnetProjectResourceTests(ITestOutputHelper outputHelper)
             .PublishAsDockerFile();
 
         using var app = builder.Build();
-        await Assert.ThrowsAsync<DistributedApplicationException>(
+        var exception = await Assert.ThrowsAsync<DistributedApplicationException>(
             () => ExecutePipelineAsync(app));
+
+        AssertUnsupportedPublishMessage(
+            exception,
+            "Resources 'api', 'worker' are DotnetProjectResource instances.");
     }
 
     [Fact]
@@ -216,6 +269,22 @@ public class DotnetProjectResourceTests(ITestOutputHelper outputHelper)
 
         var manifest = await ManifestUtils.GetManifestOrNull(resource.Resource, workspace.Path);
         Assert.Null(manifest);
+    }
+
+    [Fact]
+    public async Task AddDotnetProject_WithManifestPublishingCallback_ProducesCustomManifest()
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        var projectPath = CreateFile(workspace.Path, "MyService.csproj");
+        using var builder = TestDistributedApplicationBuilder.Create(DistributedApplicationOperation.Publish);
+        var resource = builder.AddDotnetProject("svc", projectPath, o => o.ExcludeLaunchProfile = true)
+            .WithManifestPublishingCallback(context => context.Writer.WriteString("type", "custom.v0"));
+
+        using var app = builder.Build();
+        await ExecutePipelineAsync(app);
+
+        var manifest = await ManifestUtils.GetManifest(resource.Resource, workspace.Path);
+        Assert.Equal("""{"type":"custom.v0"}""", manifest.ToJsonString());
     }
 
     [Fact]
@@ -603,6 +672,16 @@ public class DotnetProjectResourceTests(ITestOutputHelper outputHelper)
         Assert.Equal("--no-cache", args[3]);
         Assert.Contains("--no-launch-profile", args);
         Assert.Equal("--flag", args[^1]);
+    }
+
+    private static void AssertUnsupportedPublishMessage(
+        DistributedApplicationException exception,
+        string expectedSubject)
+    {
+        Assert.StartsWith($"{expectedSubject} Automatic project publishing", exception.Message);
+        Assert.All(
+            s_unsupportedPublishMessageFragments,
+            fragment => Assert.Contains(fragment, exception.Message));
     }
 
     private static Task ExecutePipelineAsync(DistributedApplication app)

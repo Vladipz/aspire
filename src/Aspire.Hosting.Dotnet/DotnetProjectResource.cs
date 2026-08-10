@@ -31,6 +31,16 @@ namespace Aspire.Hosting.Dotnet;
 public class DotnetProjectResource : ExecutableResource, IResourceWithServiceDiscovery
 {
     private const string PublishManifestStepName = "publish-manifest";
+    private const string ValidateDotnetProjectPublishStepName = "validate-dotnet-project-publish";
+    private static readonly string[] s_publishAndDeployRootStepNames =
+    [
+        WellKnownPipelineSteps.Publish,
+        WellKnownPipelineSteps.PublishPrereq,
+        WellKnownPipelineSteps.Deploy,
+        WellKnownPipelineSteps.DeployPrereq,
+        PublishManifestStepName
+    ];
+    private readonly ManifestPublishingCallbackAnnotation _unsupportedPublishCallback;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="DotnetProjectResource"/> class.
@@ -42,14 +52,18 @@ public class DotnetProjectResource : ExecutableResource, IResourceWithServiceDis
         // Ensure uniform C# project defaults, including the Rebuild command and Kestrel endpoint wiring.
         Annotations.Add(new ProjectLaunchDefaultsAnnotation());
 
+        _unsupportedPublishCallback = new ManifestPublishingCallbackAnnotation(_ =>
+            Task.FromException(new DistributedApplicationException(GetUnsupportedPublishMessage(Name))));
+
         // PublishAsDockerFile replaces the executable with a container that shares this annotation collection,
-        // while ExcludeFromManifest appends the ignore callback. Evaluate the final resource shape so both
-        // explicit choices remain valid and only an untransformed DotnetProjectResource fails.
+        // while ExcludeFromManifest appends the ignore callback and WithManifestPublishingCallback replaces the
+        // default callback. Evaluate the effective publisher so explicit choices remain valid and only an
+        // untransformed DotnetProjectResource fails.
         Annotations.Add(new PipelineStepAnnotation(context =>
         {
             var unsupportedResources = context.PipelineContext.Model.Resources
                 .OfType<DotnetProjectResource>()
-                .Where(resource => !resource.IsExcludedFromPublish())
+                .Where(static resource => resource.RequiresPublishValidation())
                 .ToArray();
 
             if (unsupportedResources.Length == 0 || !ReferenceEquals(context.Resource, unsupportedResources[0]))
@@ -61,27 +75,102 @@ public class DotnetProjectResource : ExecutableResource, IResourceWithServiceDis
             [
                 new PipelineStep
                 {
-                    Name = "validate-dotnet-project-publish",
+                    Name = ValidateDotnetProjectPublishStepName,
                     Description = "Validates publish support for .NET project resources.",
                     Action = _ => throw new DistributedApplicationException(
                         GetUnsupportedPublishMessage(unsupportedResources.Select(resource => resource.Name).ToArray())),
-                    RequiredBySteps =
-                    [
-                        WellKnownPipelineSteps.PublishPrereq,
-                        WellKnownPipelineSteps.DeployPrereq,
-                        WellKnownPipelineSteps.Publish,
-                        WellKnownPipelineSteps.Deploy,
-                        PublishManifestStepName
-                    ],
                     Resource = unsupportedResources[0]
                 }
             ];
         }));
 
+        // Pipeline configuration completes before any step action is scheduled. Add a direct dependency to every
+        // step reachable from a publish or deploy root so validation also gates sibling work that does not follow
+        // the publish-prereq/deploy-prereq convention.
+        Annotations.Add(new PipelineConfigurationAnnotation(context =>
+        {
+            var validationStep = context.Steps.SingleOrDefault(step =>
+                step.Name == ValidateDotnetProjectPublishStepName &&
+                step.Resource is DotnetProjectResource resource &&
+                resource.RequiresPublishValidation());
+
+            if (validationStep is null)
+            {
+                return;
+            }
+
+            foreach (var step in GetPublishAndDeploySteps(context.Steps))
+            {
+                if (!ReferenceEquals(step, validationStep) &&
+                    !step.DependsOnSteps.Contains(ValidateDotnetProjectPublishStepName))
+                {
+                    step.DependsOn(validationStep);
+                }
+            }
+        }));
+
         // Prevent legacy manifest publishing from falling back to executable.v0, which would serialize
         // `dotnet run` arguments containing machine-local project paths.
-        Annotations.Add(new ManifestPublishingCallbackAnnotation(_ =>
-            Task.FromException(new DistributedApplicationException(GetUnsupportedPublishMessage(Name)))));
+        Annotations.Add(_unsupportedPublishCallback);
+    }
+
+    private bool RequiresPublishValidation() =>
+        this.TryGetLastAnnotation<ManifestPublishingCallbackAnnotation>(out var effectiveCallback) &&
+        ReferenceEquals(effectiveCallback, _unsupportedPublishCallback);
+
+    private static IEnumerable<PipelineStep> GetPublishAndDeploySteps(IReadOnlyList<PipelineStep> steps)
+    {
+        // Before-start steps also run in Run mode. Gate publish/deploy work up to this shared boundary,
+        // but do not make startup work depend on publish validation.
+        var beforeStartStepNames = GetStepsRequiredByRoots(steps, [WellKnownPipelineSteps.BeforeStart])
+            .Select(step => step.Name)
+            .ToHashSet(StringComparer.Ordinal);
+
+        return GetStepsRequiredByRoots(steps, s_publishAndDeployRootStepNames, beforeStartStepNames);
+    }
+
+    private static IEnumerable<PipelineStep> GetStepsRequiredByRoots(
+        IReadOnlyList<PipelineStep> steps,
+        IReadOnlyList<string> rootStepNames,
+        IReadOnlySet<string>? excludedStepNames = null)
+    {
+        var stepsByName = steps.ToLookup(step => step.Name, StringComparer.Ordinal);
+        var requiredStepsByName = steps
+            .SelectMany(step => step.RequiredBySteps.Select(requiredByStepName => (requiredByStepName, step)))
+            .ToLookup(item => item.requiredByStepName, item => item.step, StringComparer.Ordinal);
+        var pendingSteps = new Queue<PipelineStep>();
+        var visitedStepNames = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var rootStepName in rootStepNames)
+        {
+            if (stepsByName[rootStepName].FirstOrDefault() is { } rootStep)
+            {
+                pendingSteps.Enqueue(rootStep);
+            }
+        }
+
+        while (pendingSteps.TryDequeue(out var step))
+        {
+            if (!visitedStepNames.Add(step.Name) || excludedStepNames?.Contains(step.Name) is true)
+            {
+                continue;
+            }
+
+            yield return step;
+
+            foreach (var dependencyStepName in step.DependsOnSteps)
+            {
+                if (stepsByName[dependencyStepName].FirstOrDefault() is { } dependencyStep)
+                {
+                    pendingSteps.Enqueue(dependencyStep);
+                }
+            }
+
+            foreach (var requiredStep in requiredStepsByName[step.Name])
+            {
+                pendingSteps.Enqueue(requiredStep);
+            }
+        }
     }
 
     private static string GetUnsupportedPublishMessage(string resourceName) => GetUnsupportedPublishMessage([resourceName]);
@@ -95,8 +184,9 @@ public class DotnetProjectResource : ExecutableResource, IResourceWithServiceDis
         var runOnlySubject = resourceNames.Count == 1 ? "it" : "a resource";
 
         return $"{subject} Automatic project publishing for this experimental resource type is not supported. " +
-            $"Use {nameof(ProjectResourceBuilderExtensions.AddProject)}<TProject>(...) for an AppHost project reference or {nameof(ProjectResourceBuilderExtensions.AddCSharpApp)}(...) for a path-based project or file-based app. " +
-            $"To publish {publishTarget} using explicit container configuration, call {nameof(ExecutableResourceBuilderExtensions.PublishAsDockerFile)}(...). " +
-            $"If {runOnlySubject} is intentionally run-only, call {nameof(ResourceBuilderExtensions.ExcludeFromManifest)}().";
+            $"For a C# AppHost project reference, use {nameof(ProjectResourceBuilderExtensions.AddProject)}<TProject>(...). " +
+            $"For a path-based project or file-based app, use {nameof(ProjectResourceBuilderExtensions.AddCSharpApp)}(...) in C# or addCSharpApp(...) in TypeScript. " +
+            $"To publish {publishTarget} using explicit container configuration, call {nameof(ExecutableResourceBuilderExtensions.PublishAsDockerFile)}(...) in C# or publishAsDockerFile(...) in TypeScript. " +
+            $"If {runOnlySubject} is intentionally run-only, call {nameof(ResourceBuilderExtensions.ExcludeFromManifest)}() in C# or excludeFromManifest() in TypeScript.";
     }
 }
